@@ -1,4 +1,43 @@
 
+#include <ESP32Servo.h>
+
+Servo rotationalServo;
+
+const int servoPin = 47;
+
+void setup() {
+  Serial.begin(115200);
+
+  rotationalServo.setPeriodHertz(50);
+  rotationalServo.attach(servoPin, 500, 2400);
+
+  Serial.println("Testing rotational servo on GPIO 47");
+}
+
+void loop() {
+
+  // Clockwise
+  Serial.println("CLOCKWISE");
+  rotationalServo.writeMicroseconds(1000);
+  delay(2000);
+
+  // Stop
+  Serial.println("STOP");
+  rotationalServo.writeMicroseconds(1535);
+  delay(2000);
+
+  // Anticlockwise
+  Serial.println("ANTICLOCKWISE");
+  rotationalServo.writeMicroseconds(2000);
+  delay(2000);
+
+  // Stop
+  Serial.println("STOP");
+  rotationalServo.writeMicroseconds(1535);
+  delay(2000);
+}
+
+
 <!DOCTYPE html>
 <html>
 <head>
