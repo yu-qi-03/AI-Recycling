@@ -1,0 +1,1137 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+<title>AI Recycling System</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1"></script>
+
+<style>
+body {
+    font-family: Arial;
+    text-align: center;
+    background: #e8f5e9;
+}
+
+.container {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 25px;
+}
+
+video, canvas {
+    width: 400px;
+    max-width: 90vw;
+    aspect-ratio: 4/3;
+    object-fit: contain;
+    border: 3px solid green;
+    border-radius: 10px;
+    background: black;
+}
+
+button, select, input {
+    padding: 12px;
+    margin: 8px;
+    cursor: pointer;
+}
+
+button {
+    border: 1px solid #aaa;
+    border-radius: 8px;
+}
+
+.panel {
+    background: white;
+    padding: 20px;
+    border-radius: 12px;
+    max-width: 600px;
+    margin: 20px auto;
+}
+
+#result {
+    font-size: 36px;
+    font-weight: bold;
+}
+
+.binary {
+    font-size: 40px;
+    font-weight: bold;
+}
+
+.binaryBox {
+    background: #e8f5e9;
+    padding: 20px;
+    border-radius: 10px;
+    min-width: 180px;
+}
+
+#log {
+    background: #17231b;
+    color: #90ee90;
+    padding: 15px;
+    height: 180px;
+    overflow-y: auto;
+    text-align: left;
+    white-space: pre-wrap;
+    border-radius: 8px;
+    font-family: monospace;
+}
+
+#weight {
+    width: 80%;
+}
+
+.metal {
+    background: #d4af37;
+}
+
+.glass {
+    background: #16a34a;
+    color: white;
+}
+
+.plastic {
+    background: #dc2626;
+    color: white;
+}
+
+.paper {
+    background: #2563eb;
+    color: white;
+}
+</style>
+</head>
+
+<body>
+
+<h1>AI Recycling System</h1>
+<h3>Colour Detection + MobileNet AI</h3>
+
+<button onclick="loadAI()">Load AI</button>
+
+<input type="file" id="references"
+webkitdirectory multiple>
+
+<br>
+
+<select id="cameraSelect"></select>
+
+<button onclick="startCamera()">Start Camera</button>
+<button onclick="connectESP32()">Connect ESP32</button>
+<button onclick="capture()">Test Capture</button>
+<button onclick="resetCapture()">Reset</button>
+
+<p id="aiStatus">AI not loaded</p>
+<p id="cameraStatus">Camera disconnected</p>
+<p id="espStatus">ESP32 disconnected</p>
+<p id="status">Waiting for object</p>
+
+<div class="container">
+
+<div>
+<h2>Live Camera</h2>
+<video id="video" autoplay muted playsinline></video>
+</div>
+
+<div>
+<h2>Captured Object</h2>
+<canvas id="canvas"></canvas>
+</div>
+
+</div>
+
+<div class="panel">
+
+<h3>Recognition Settings</h3>
+
+Colour priority: <b id="colourWeight">70%</b>
+
+<br>
+
+<input type="range" id="weight"
+min="0" max="100" value="70"
+oninput="updateWeight()">
+
+<br>
+
+AI priority: <b id="aiWeight">30%</b>
+
+</div>
+
+<div class="panel">
+
+<h2>Final Classification</h2>
+
+<div id="result">Waiting...</div>
+
+<p id="confidence"></p>
+<p id="detectedColour"></p>
+
+<h3>Classification Binary</h3>
+
+<div id="binary" class="binary">--</div>
+
+</div>
+
+<div class="panel">
+
+<h2>ESP32 Communication Monitor</h2>
+
+<div class="container">
+
+<div class="binaryBox">
+Binary Sent
+<div id="sentBinary" class="binary">--</div>
+</div>
+
+<div class="binaryBox">
+Binary Received by ESP32
+<div id="receivedBinary" class="binary">--</div>
+</div>
+
+</div>
+
+<h3 id="transmissionStatus">
+Waiting for transmission
+</h3>
+
+<p id="receivedMaterial"></p>
+
+<h3>Manual Binary Test</h3>
+
+<button class="metal" onclick="sendBinary('00')">
+Metal 00
+</button>
+
+<button class="glass" onclick="sendBinary('01')">
+Glass 01
+</button>
+
+<button class="plastic" onclick="sendBinary('10')">
+Plastic 10
+</button>
+
+<button class="paper" onclick="sendBinary('11')">
+Paper 11
+</button>
+
+<h3>Communication Log</h3>
+
+<div id="log">System started</div>
+
+<button onclick="clearLog()">Clear Log</button>
+
+</div>
+
+<div class="panel">
+<h3>Recognition Scores</h3>
+<div id="scores">Waiting for object</div>
+</div>
+
+<script>
+
+const $ = id => document.getElementById(id);
+
+const video = $("video");
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+
+let model;
+let stream;
+let port;
+let writer;
+let resetTimer;
+let ackTimer;
+
+let captureID = 0;
+let connecting = false;
+let loadingAI = false;
+let loadingReferences = false;
+
+let pendingBinary = null;
+let referenceData = [];
+
+const MIN_SIMILARITY = 0.30;
+
+const codes = {
+    metal: "00",
+    glass: "01",
+    plastic: "10",
+    paper: "11"
+};
+
+const materials = {
+    "00": "METAL",
+    "01": "GLASS",
+    "10": "PLASTIC",
+    "11": "PAPER"
+};
+
+const colours = {
+    metal: "#b8860b",
+    glass: "#16a34a",
+    plastic: "#dc2626",
+    paper: "#2563eb"
+};
+
+const colourNames = {
+    metal: "Gold / Yellow",
+    glass: "Green",
+    plastic: "Red",
+    paper: "Blue"
+};
+
+// COMMUNICATION LOG
+
+function addLog(message) {
+
+    const time = new Date().toLocaleTimeString();
+
+    $("log").textContent +=
+        "\n[" + time + "] " + message;
+
+    $("log").scrollTop = $("log").scrollHeight;
+}
+
+function clearLog() {
+    $("log").textContent = "";
+}
+
+function transmissionStatus(message, colour) {
+
+    $("transmissionStatus").innerText = message;
+    $("transmissionStatus").style.color = colour;
+}
+
+// SEND BINARY TO ESP32
+
+async function sendBinary(code) {
+
+    if (!writer) {
+
+        transmissionStatus(
+            "ESP32 not connected", "red"
+        );
+
+        return;
+    }
+
+    if (pendingBinary !== null) {
+
+        addLog("Waiting for previous acknowledgement");
+
+        return;
+    }
+
+    pendingBinary = code;
+
+    $("sentBinary").innerText = code;
+    $("receivedBinary").innerText = "--";
+    $("receivedMaterial").innerText = "";
+
+    transmissionStatus(
+        "Waiting for ESP32 confirmation...",
+        "orange"
+    );
+
+    addLog("Website -> ESP32: " + code);
+
+    clearTimeout(ackTimer);
+
+    ackTimer = setTimeout(() => {
+
+        if (pendingBinary === code) {
+
+            pendingBinary = null;
+
+            transmissionStatus(
+                "No acknowledgement received",
+                "red"
+            );
+
+            addLog("ERROR: ESP32 did not confirm " + code);
+        }
+
+    }, 3000);
+
+    try {
+
+        await writer.write(
+            new TextEncoder().encode(code + "\n")
+        );
+
+    } catch (error) {
+
+        clearTimeout(ackTimer);
+
+        pendingBinary = null;
+
+        transmissionStatus("Transmission failed", "red");
+
+        addLog("ERROR: " + error.message);
+    }
+}
+
+// PROCESS MESSAGES FROM ESP32
+
+function processMessage(command) {
+
+    if (!command) return;
+
+    addLog("ESP32 -> Website: " + command);
+
+    if (command === "CAPTURE") {
+
+        capture();
+        return;
+    }
+
+    if (command === "Object removed") {
+
+        delayedReset();
+        return;
+    }
+
+    // CHECK ESP32 ACKNOWLEDGEMENT
+
+    if (command.startsWith("Received:")) {
+
+        const material = command
+            .replace("Received:", "")
+            .trim()
+            .toLowerCase();
+
+        const receivedCode = codes[material];
+
+        if (receivedCode === undefined) return;
+
+        $("receivedBinary").innerText = receivedCode;
+
+        $("receivedMaterial").innerText =
+            "ESP32 received: " + material.toUpperCase();
+
+        if (pendingBinary === receivedCode) {
+
+            clearTimeout(ackTimer);
+
+            pendingBinary = null;
+
+            transmissionStatus(
+                "Transmission confirmed!",
+                "green"
+            );
+
+            addLog("SUCCESS: Binary " + receivedCode +
+                   " acknowledged by ESP32");
+
+        } else if (pendingBinary !== null) {
+
+            clearTimeout(ackTimer);
+
+            pendingBinary = null;
+
+            transmissionStatus(
+                "Binary mismatch!",
+                "red"
+            );
+
+            addLog("ERROR: Unexpected binary received");
+
+        } else {
+
+            transmissionStatus(
+                "Acknowledgement received without pending test",
+                "orange"
+            );
+        }
+    }
+}
+
+// UPDATE RECOGNITION PRIORITY
+
+function updateWeight() {
+
+    const weight = Number($("weight").value);
+
+    $("colourWeight").innerText = weight + "%";
+
+    $("aiWeight").innerText =
+        (100 - weight) + "%";
+}
+
+// LOAD MOBILENET
+
+async function loadAI() {
+
+    if (model || loadingAI) return;
+
+    loadingAI = true;
+
+    try {
+
+        $("aiStatus").innerText =
+            "Loading MobileNet...";
+
+        await tf.ready();
+
+        model = await mobilenet.load({
+            version: 2,
+            alpha: 1.0
+        });
+
+        $("aiStatus").innerText =
+            "AI loaded - Select reference folder";
+
+    } catch (error) {
+
+        $("aiStatus").innerText =
+            "AI error: " + error.message;
+
+    } finally {
+
+        loadingAI = false;
+    }
+}
+
+// EXTRACT IMAGE FEATURES
+
+async function getFeatures(image) {
+
+    const tensor = model.infer(image, true);
+
+    try {
+
+        return Array.from(await tensor.data());
+
+    } finally {
+
+        tensor.dispose();
+    }
+}
+
+// LOAD REFERENCE PHOTOS
+
+$("references").addEventListener(
+    "change", async function(event) {
+
+    if (!model) {
+
+        alert("Click Load AI first!");
+        event.target.value = "";
+        return;
+    }
+
+    if (loadingReferences) return;
+
+    loadingReferences = true;
+    referenceData = [];
+
+    try {
+
+        for (const file of event.target.files) {
+
+            const path = file.webkitRelativePath
+                .toLowerCase().split("/");
+
+            const material = Object.keys(codes).find(
+                name => path.includes(name)
+            );
+
+            if (!material) continue;
+
+            if (!file.type.startsWith("image/")) continue;
+
+            const url = URL.createObjectURL(file);
+
+            try {
+
+                const image = new Image();
+
+                image.src = url;
+
+                await image.decode();
+
+                const features = await getFeatures(image);
+
+                referenceData.push({
+                    material,
+                    features
+                });
+
+                $("aiStatus").innerText =
+                    "Processing photos: " +
+                    referenceData.length;
+
+            } finally {
+
+                URL.revokeObjectURL(url);
+            }
+
+            await tf.nextFrame();
+        }
+
+        const complete = Object.keys(codes).every(
+            name => referenceData.some(
+                item => item.material === name
+            )
+        );
+
+        $("aiStatus").innerText = complete
+            ? "AI ready - " + referenceData.length + " photos"
+            : "Missing reference photos";
+
+    } catch (error) {
+
+        referenceData = [];
+
+        $("aiStatus").innerText =
+            "Reference error: " + error.message;
+
+    } finally {
+
+        loadingReferences = false;
+    }
+});
+
+// RGB TO HSV
+
+function rgbToHsv(r, g, b) {
+
+    r /= 255;
+    g /= 255;
+    b /= 255;
+
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const difference = max - min;
+
+    let h = 0;
+
+    const s = max === 0 ? 0 : difference / max;
+    const v = max;
+
+    if (difference !== 0) {
+
+        if (max === r) {
+
+            h = ((g - b) / difference) % 6;
+
+        } else if (max === g) {
+
+            h = (b - r) / difference + 2;
+
+        } else {
+
+            h = (r - g) / difference + 4;
+        }
+
+        h *= 60;
+
+        if (h < 0) h += 360;
+    }
+
+    return {h, s, v};
+}
+
+// COLOUR DETECTION
+
+function detectColours(image) {
+
+    const smallCanvas = document.createElement("canvas");
+
+    smallCanvas.width = 160;
+    smallCanvas.height = 120;
+
+    const smallCtx = smallCanvas.getContext("2d");
+
+    smallCtx.drawImage(
+        image,
+        image.width * 0.15,
+        image.height * 0.15,
+        image.width * 0.70,
+        image.height * 0.70,
+        0, 0, 160, 120
+    );
+
+    const pixels = smallCtx.getImageData(
+        0, 0, 160, 120
+    ).data;
+
+    const counts = {
+        metal: 0,
+        glass: 0,
+        plastic: 0,
+        paper: 0
+    };
+
+    let total = 0;
+
+    for (let i = 0; i < pixels.length; i += 4) {
+
+        const {h, s, v} = rgbToHsv(
+            pixels[i],
+            pixels[i + 1],
+            pixels[i + 2]
+        );
+
+        if (s < 0.25 || v < 0.18) continue;
+
+        total++;
+
+        if (h <= 15 || h >= 345) {
+
+            counts.plastic++;
+
+        } else if (h >= 20 && h <= 70) {
+
+            counts.metal++;
+
+        } else if (h > 70 && h <= 165) {
+
+            counts.glass++;
+
+        } else if (h >= 180 && h <= 265) {
+
+            counts.paper++;
+        }
+    }
+
+    const scores = {};
+
+    for (const material of Object.keys(codes)) {
+
+        scores[material] =
+            total > 0 ? counts[material] / total : 0;
+    }
+
+    return {
+        scores,
+        reliable: total >= 384
+    };
+}
+
+// AI SIMILARITY
+
+function similarity(a, b) {
+
+    let dot = 0;
+    let normA = 0;
+    let normB = 0;
+
+    for (let i = 0; i < a.length; i++) {
+
+        dot += a[i] * b[i];
+        normA += a[i] * a[i];
+        normB += b[i] * b[i];
+    }
+
+    return dot /
+        (Math.sqrt(normA) * Math.sqrt(normB) || 1);
+}
+
+// HYBRID RECOGNITION
+
+async function recognise(image, id) {
+
+    $("result").innerText = "Analysing...";
+
+    try {
+
+        const colourResult = detectColours(image);
+        const colourScores = colourResult.scores;
+
+        const aiScores = {
+            metal: 0,
+            glass: 0,
+            plastic: 0,
+            paper: 0
+        };
+
+        const aiReady =
+            model &&
+            !loadingReferences &&
+            Object.keys(codes).every(
+                name => referenceData.some(
+                    item => item.material === name
+                )
+            );
+
+        if (aiReady) {
+
+            const features = await getFeatures(image);
+
+            for (const material of Object.keys(codes)) {
+
+                const matches = referenceData
+                    .filter(item => item.material === material)
+                    .map(item =>
+                        similarity(features, item.features)
+                    )
+                    .sort((a, b) => b - a)
+                    .slice(0, 3);
+
+                aiScores[material] = Math.max(
+                    0,
+                    matches.reduce(
+                        (sum, value) => sum + value, 0
+                    ) / matches.length
+                );
+            }
+        }
+
+        if (id !== captureID) return;
+
+        const colourAvailable =
+            colourResult.reliable &&
+            Math.max(...Object.values(colourScores)) >= 0.30;
+
+        if (!colourAvailable && !aiReady) {
+
+            $("result").innerText = "Unknown";
+            $("confidence").innerText =
+                "Insufficient colour or AI data";
+
+            $("scores").innerText = "No reliable scores";
+            return;
+        }
+
+        let colourWeight =
+            Number($("weight").value) / 100;
+
+        if (!aiReady) colourWeight = 1;
+
+        if (!colourAvailable && aiReady) colourWeight = 0;
+
+        const aiWeight = 1 - colourWeight;
+
+        const scores = Object.keys(codes).map(material => ({
+
+            material,
+
+            score:
+                colourScores[material] * colourWeight +
+                aiScores[material] * aiWeight
+
+        }));
+
+        scores.sort((a, b) => b.score - a.score);
+
+        const best = scores[0];
+
+        const strongestColour = Object.keys(codes)
+            .sort((a, b) =>
+                colourScores[b] - colourScores[a]
+            )[0];
+
+        $("detectedColour").innerText = colourAvailable
+            ? "Detected colour: " + colourNames[strongestColour]
+            : "Detected colour: Unclear";
+
+        $("scores").innerHTML = scores.map(item =>
+
+            "<b>" + item.material.toUpperCase() + "</b>" +
+
+            "<br>Colour: " +
+            (colourScores[item.material] * 100).toFixed(1) + "%" +
+
+            " | AI: " +
+            (aiReady
+                ? (aiScores[item.material] * 100).toFixed(1) + "%"
+                : "Not loaded") +
+
+            "<br>Combined: " +
+            (item.score * 100).toFixed(1) + "%<hr>"
+
+        ).join("");
+
+        $("confidence").innerText =
+            "Combined score: " +
+            (best.score * 100).toFixed(1) + "%";
+
+        if (best.score < MIN_SIMILARITY) {
+
+            $("result").innerText = "Unknown";
+            $("result").style.color = "orange";
+            $("binary").innerText = "--";
+
+            return;
+        }
+
+        $("result").innerText =
+            best.material.toUpperCase();
+
+        $("result").style.color =
+            colours[best.material];
+
+        $("binary").innerText =
+            codes[best.material];
+
+        // AUTOMATICALLY SEND BINARY
+
+        await sendBinary(codes[best.material]);
+
+    } catch (error) {
+
+        if (id !== captureID) return;
+
+        $("result").innerText = "Recognition error";
+        $("status").innerText = error.message;
+    }
+}
+
+// LIST CAMERAS
+
+async function listCameras() {
+
+    const devices =
+        await navigator.mediaDevices.enumerateDevices();
+
+    const cameras = devices.filter(
+        device => device.kind === "videoinput"
+    );
+
+    const selected = $("cameraSelect").value;
+
+    $("cameraSelect").innerHTML = "";
+
+    cameras.forEach((camera, index) => {
+
+        const option = document.createElement("option");
+
+        option.value = camera.deviceId;
+
+        option.text =
+            camera.label || "Camera " + (index + 1);
+
+        $("cameraSelect").appendChild(option);
+    });
+
+    if (cameras.some(c => c.deviceId === selected)) {
+
+        $("cameraSelect").value = selected;
+    }
+}
+
+listCameras().catch(console.error);
+
+// START LIVE CAMERA
+
+async function startCamera() {
+
+    try {
+
+        if (stream) {
+
+            stream.getTracks().forEach(
+                track => track.stop()
+            );
+        }
+
+        const selectedCamera = $("cameraSelect").value;
+
+        stream = await navigator.mediaDevices.getUserMedia({
+
+            audio: false,
+
+            video: {
+
+                deviceId: selectedCamera
+                    ? {exact: selectedCamera}
+                    : undefined,
+
+                width: {ideal: 640},
+                height: {ideal: 480},
+                frameRate: {ideal: 30}
+            }
+        });
+
+        video.srcObject = stream;
+
+        await video.play();
+
+        $("cameraStatus").innerText = "Camera: LIVE";
+
+        await listCameras();
+
+        $("cameraSelect").value =
+            stream.getVideoTracks()[0].getSettings().deviceId;
+
+    } catch (error) {
+
+        $("cameraStatus").innerText =
+            "Camera error: " + error.message;
+    }
+}
+
+// CAPTURE PHOTO
+
+function capture() {
+
+    clearTimeout(resetTimer);
+
+    if (video.readyState < 2) {
+
+        $("status").innerText = "Camera not ready";
+
+        return;
+    }
+
+    const id = ++captureID;
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    ctx.drawImage(video, 0, 0);
+
+    $("result").innerText = "Analysing...";
+    $("result").style.color = "black";
+
+    $("confidence").innerText = "";
+    $("detectedColour").innerText = "";
+    $("binary").innerText = "--";
+    $("scores").innerText = "Analysing...";
+
+    $("status").innerText = "Object captured";
+
+    const snapshot = document.createElement("canvas");
+
+    snapshot.width = canvas.width;
+    snapshot.height = canvas.height;
+
+    snapshot.getContext("2d").drawImage(canvas, 0, 0);
+
+    recognise(snapshot, id);
+}
+
+// RESET CAPTURED PHOTO
+
+function resetCapture() {
+
+    clearTimeout(resetTimer);
+
+    captureID++;
+
+    ctx.clearRect(
+        0, 0, canvas.width, canvas.height
+    );
+
+    $("result").innerText = "Waiting...";
+    $("result").style.color = "black";
+
+    $("confidence").innerText = "";
+    $("detectedColour").innerText = "";
+    $("binary").innerText = "--";
+
+    $("scores").innerText = "Waiting for object";
+
+    $("status").innerText = "Ready for next object";
+
+    // Communication results remain visible
+}
+
+// ONE SECOND RESET
+
+function delayedReset() {
+
+    clearTimeout(resetTimer);
+
+    $("status").innerText =
+        "Object removed - Resetting in 1 second";
+
+    resetTimer = setTimeout(resetCapture, 1000);
+}
+
+// CONNECT ESP32
+
+async function connectESP32() {
+
+    if (port || connecting) return;
+
+    connecting = true;
+
+    let reader;
+
+    try {
+
+        port = await navigator.serial.requestPort();
+
+        await port.open({
+            baudRate: 115200
+        });
+
+        writer = port.writable.getWriter();
+        reader = port.readable.getReader();
+
+        $("espStatus").innerText = "ESP32 connected";
+
+        addLog("ESP32 connected successfully");
+
+        const decoder = new TextDecoder();
+
+        let buffer = "";
+
+        while (true) {
+
+            const {value, done} = await reader.read();
+
+            if (done) break;
+
+            buffer += decoder.decode(value, {
+                stream: true
+            });
+
+            const lines = buffer.split("\n");
+
+            buffer = lines.pop();
+
+            for (const line of lines) {
+
+                processMessage(line.trim());
+            }
+        }
+
+    } catch (error) {
+
+        $("espStatus").innerText =
+            "ESP32 error: " + error.message;
+
+        addLog("ERROR: " + error.message);
+
+    } finally {
+
+        clearTimeout(ackTimer);
+
+        pendingBinary = null;
+
+        if (reader) reader.releaseLock();
+
+        if (writer) writer.releaseLock();
+
+        writer = null;
+
+        if (port) {
+
+            try {
+
+                await port.close();
+
+            } catch (error) {
+
+                console.log(error);
+            }
+        }
+
+        port = null;
+        connecting = false;
+
+        $("espStatus").innerText = "ESP32 disconnected";
+
+        transmissionStatus("ESP32 disconnected", "red");
+    }
+}
+
+</script>
+</body>
+</html>
